@@ -15,7 +15,7 @@ internal static class GrabRedirect
     internal static bool TargetsPlayer2(Transform target)
     {
         var p2 = SecondDiver.Player2;
-        return p2 != null && target != null && (target.Pointer == p2.transform.Pointer || target.IsChildOf(p2.transform));
+        return p2 != null && target != null && (target.Ptr() == p2.transform.Ptr() || target.IsChildOf(p2.transform));
     }
 
     internal static bool HoldTargetsPlayer2(BiteHoldSkillRunner runner)
@@ -102,10 +102,10 @@ internal static class GrabAttachQte
     {
         __state = false;
         var hold = __instance.GetComponent<BiteHoldSkillRunner>() ?? __instance.GetComponentInParent<BiteHoldSkillRunner>();
-        if (NoSharkGrab.Skip("attach struggle", NoSharkGrab.FishName(__instance),
-                GrabRedirect.HoldTargetsPlayer2(hold) || NoSharkGrab.CloserToPlayer2(__instance), __instance))
+        var onP2 = !NoSharkGrab.IsHoldingP1(__instance) && (GrabRedirect.HoldTargetsPlayer2(hold) || NoSharkGrab.CloserToPlayer2(__instance));
+        if (NoSharkGrab.Skip("attach struggle", NoSharkGrab.FishName(__instance), onP2, __instance))
             return false;
-        __state = GrabRedirect.Begin(GrabRedirect.HoldTargetsPlayer2(hold), "struggle start");
+        __state = GrabRedirect.Begin(!NoSharkGrab.IsHoldingP1(__instance) && GrabRedirect.HoldTargetsPlayer2(hold), "struggle start");
         return true;
     }
     private static void Postfix(bool __state) => GrabRedirect.End(__state);
@@ -119,6 +119,7 @@ internal static class GrabAttach
 {
     private static Transform _p2AttachedTo;
     private static bool _p1Attached, _redirecting;
+    internal static bool P1Attached => _p1Attached;
     internal static bool AnyoneHeld => _p1Attached || _p2AttachedTo != null;
     private static float _p2AttachedAt;
     private static int _logs, _fishLogs;
@@ -162,25 +163,25 @@ internal static class GrabAttach
         var p2 = SecondDiver.Player2;
         if (p2 == null || fish == null || _marked.Count == 0 || SecondDiver.InPlayer2Turn)
             return false;
-        if (!_marked.TryGetValue(fish.Pointer, out var entry))
+        if (!_marked.TryGetValue(fish.Ptr(), out var entry))
             return false;
         var holding = _p2AttachedTo != null && _p2AttachedTo.IsChildOf(fish.transform);
         if (entry.until < Time.time && !holding)
         {
-            _marked.Remove(fish.Pointer);
+            _marked.Remove(fish.Ptr());
             Plugin.Logger.LogInfo($"Grab: {fish.name} no longer after player 2");
             return false;
         }
         try
         {
             var target = fish.Target;
-            if (target == null || target.Pointer != p2.transform.Pointer)
+            if (target == null || target.Ptr() != p2.transform.Ptr())
                 fish.Target = p2.transform;
         }
         catch
         {
         }
-        if (_fishLogs < 20 && _loggedFish.Add(fish.Pointer))
+        if (_fishLogs < 20 && _loggedFish.Add(fish.Ptr()))
         {
             _fishLogs++;
             Plugin.Logger.LogInfo($"Grab: {fish.name} runs as player 2's turn (after player 2)");
@@ -318,7 +319,7 @@ internal static class GrabAttach
             Plugin.Logger.LogInfo($"Grab: player 2 lost {drop:F0} oxygen, no attacking fish nearby ({all.Length} in level)");
             return;
         }
-        _marked[best.Pointer] = (best, Time.time + 12f);
+        _marked[best.Ptr()] = (best, Time.time + 12f);
         try { best.Target = p2.transform; }
         catch (Exception exception) { Plugin.Logger.LogWarning($"Grab: retarget {best.name}: {exception.Message}"); }
         Plugin.Logger.LogInfo($"Grab: {best.name} hit player 2 ({drop:F0} oxygen, {bestDistance:F1} away); it now goes after player 2");
@@ -335,10 +336,10 @@ internal static class GrabAttach
             var fish = c.GetComponentInParent<DR.AI.SABaseFishSystem>();
             if (fish == null)
                 return false;
-            if (_marked.TryGetValue(fish.Pointer, out var entry) && entry.until >= Time.time)
+            if (_marked.TryGetValue(fish.Ptr(), out var entry) && entry.until >= Time.time)
                 return true;
             var target = fish.Target;
-            return target != null && (target.Pointer == p2.transform.Pointer || target.IsChildOf(p2.transform));
+            return target != null && (target.Ptr() == p2.transform.Ptr() || target.IsChildOf(p2.transform));
         }
         catch
         {
@@ -390,8 +391,9 @@ internal static class GrabAttach
         var p2 = SecondDiver.Player2;
         try
         {
-            var onP2 = p2 != null && who != null && who.Pointer == p2.Pointer;
-            if (!onP2 && p1 != null && p2 != null && point != null)
+            var holdingP1 = point != null && NoSharkGrab.IsHoldingP1(point);
+            var onP2 = !holdingP1 && p2 != null && who != null && who.Ptr() == p2.Ptr();
+            if (!holdingP1 && !onP2 && p1 != null && p2 != null && point != null)
                 onP2 = Vector2.Distance(point.position, p2.transform.position) < Vector2.Distance(point.position, p1.transform.position);
             if (NoSharkGrab.Skip("attach to mouth", NoSharkGrab.FishName(point), onP2, point))
             {
@@ -407,20 +409,23 @@ internal static class GrabAttach
         {
             var d1 = p1 != null && point != null ? Vector2.Distance(point.position, p1.transform.position) : -1f;
             var d2 = p2 != null && point != null ? Vector2.Distance(point.position, p2.transform.position) : -1f;
-            var isP1 = p1 != null && who != null && who.Pointer == p1.Pointer;
+            var isP1 = p1 != null && who != null && who.Ptr() == p1.Ptr();
             CoopTest.Record($"attach to mouth: {(isP1 ? "P1" : "P2")}");
             if (_logs++ < 30)
                 Plugin.Logger.LogInfo(
                     $"Grab attach: {(isP1 ? "player 1" : "player 2")} to {Describe(point)} type={a4} p2Turn={SecondDiver.InPlayer2Turn} " +
                     $"distance to P1={d1:F2} P2={d2:F2} fishAfterP2={MarkedOnP2(point)}");
-            var marked = MarkedOnP2(point);
-            if (!isP1 || p2 == null || SecondDiver.InPlayer2Turn || d2 < 0f || d1 < 0f || (d2 >= d1 && !marked))
+            var holdingP1Now = point != null && NoSharkGrab.IsHoldingP1(point);
+            var marked = !holdingP1Now && MarkedOnP2(point);
+            if (!isP1 || holdingP1Now || p2 == null || SecondDiver.InPlayer2Turn || d2 < 0f || d1 < 0f || (d2 >= d1 && !marked))
             {
                 Focus(who, 30f);
                 if (isP1)
                 {
                     _p1Attached = true;
                     _p1AttachedTo = point;
+                    if (point != null)
+                        NoSharkGrab.MarkHoldingP1(point);
                     try { _p1Grabber = point.GetComponentInParent<DR.AI.FishAISystem>(true)?.transform ?? point.root; }
                     catch { _p1Grabber = point; }
                     _p1DetachedAt = -1f;
@@ -466,7 +471,7 @@ internal static class GrabAttach
             return true;
         var p1 = SecondDiver.Player1;
         var p2 = SecondDiver.Player2;
-        var isP1 = p1 != null && who != null && who.Pointer == p1.Pointer;
+        var isP1 = p1 != null && who != null && who.Ptr() == p1.Ptr();
         if (_focus != null)
             _focusUntil = Time.time + 3f;
         if (_logs++ < 30)
@@ -517,18 +522,18 @@ internal static class GrabAttach
             var owner = skills.GetOwner;
             if (owner == null)
                 return false;
-            _fish[owner.Pointer] = (owner, skills, Time.frameCount);
-            var marked = _onP2Until.TryGetValue(owner.Pointer, out var until) && until >= Time.time;
+            _fish[owner.Ptr()] = (owner, skills, Time.frameCount);
+            var marked = _onP2Until.TryGetValue(owner.Ptr(), out var until) && until >= Time.time;
             if (marked)
             {
                 var t = skills.GetHasTarget;
-                if (t != null && (t.Target == null || t.Target.Pointer != p2.transform.Pointer))
+                if (t != null && (t.Target == null || t.Target.Ptr() != p2.transform.Ptr()))
                     t.Target = p2.transform;
             }
             var holding = _p2AttachedTo != null && _p2AttachedTo.IsChildOf(owner.transform);
             var target = skills.GetHasTarget?.Target;
-            var hunting = marked || target != null && (target.Pointer == p2.transform.Pointer || target.IsChildOf(p2.transform));
-            if ((holding || hunting) && _fishLogs < 20 && _loggedFish.Add(owner.Pointer))
+            var hunting = marked || target != null && (target.Ptr() == p2.transform.Ptr() || target.IsChildOf(p2.transform));
+            if ((holding || hunting) && _fishLogs < 20 && _loggedFish.Add(owner.Ptr()))
             {
                 _fishLogs++;
                 Plugin.Logger.LogInfo($"Grab: {owner.name} ({owner.GetIl2CppType().Name}) {(holding ? "holds" : "targets")} player 2; its skills run as player 2's turn");
@@ -585,7 +590,7 @@ internal static class TraceActionLock
             return;
         _logs++;
         var p2 = SecondDiver.Player2;
-        var who = __instance != null && __instance.Pointer == p2.Pointer ? "player 2" : "player 1";
+        var who = __instance != null && __instance.Ptr() == p2.Ptr() ? "player 2" : "player 1";
         Plugin.Logger.LogInfo($"Action lock {(__0 ? "ON" : "off")} on {who} (p2Turn={SecondDiver.InPlayer2Turn}) -> P1 locked={SecondDiver.Player1?.IsActionLock} P2 locked={p2.IsActionLock}");
     }
 }

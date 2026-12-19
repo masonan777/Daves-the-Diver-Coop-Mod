@@ -20,7 +20,7 @@ internal static class P2Hud
     internal static ActionSwitchUI Copy => _copy;
 
     internal static bool IsOriginal(ActionSwitchUI ui) =>
-        ui != null && _original != null && _copy != null && ui.Pointer == _original.Pointer;
+        ui != null && _original != null && _copy != null && ui.Ptr() == _original.Ptr();
 
     internal static bool RouteToCopy(ActionSwitchUI ui) => IsOriginal(ui) && SecondDiver.InPlayer2Turn;
 
@@ -50,10 +50,15 @@ internal static class P2Hud
             _copy = copyObject.GetComponent<ActionSwitchUI>();
             var originalRect = source.GetComponent<RectTransform>();
             var copyRect = copyObject.GetComponent<RectTransform>();
-            // Player 2: top-right (copy still has the original bottom-right layout).
-            Place(originalRect, copyRect, false, true);
+            // Player 2: top-left of the right half-screen (x ≈ [0.538..0.772], y ≈ [0.87..0.97]).
+            // This mirrors P1's top-left corner inside P2's own split-screen viewport and keeps
+            // clear of BOTH center MissionRadar (x=[0.47..0.53]) AND top-right mission/recipe/target
+            // HUD icons (ItemExplorationPanel x=[0.80..0.98], TargetHUDIndicatorMarker x=[0.92..1.00]).
+            PlaceForPlayer2RightHalf(originalRect, copyRect);
+            ClampInsideCanvas(copyRect);
             // Player 1: top-left.
             MovePlayerOnePanel(originalRect, originalRect);
+            ClampInsideCanvas(originalRect);
             var images = copyObject.GetComponentsInChildren(Il2CppType.Of<Image>(), true);
             for (var i = 0; i < images.Length; i++)
             {
@@ -113,6 +118,89 @@ internal static class P2Hud
         to.pivot = pivot;
         to.anchoredPosition = pos;
         to.sizeDelta = size;
+    }
+
+    // Place P2's ActionSwitchUI at the top-left of the right half-screen (just past center
+    // MissionRadar at x=0.53, and cleanly left of top-right ItemExplorationPanel at x=0.80
+    // and right-edge TargetHUDIndicatorMarker at x=0.92..1.00).
+    private static void PlaceForPlayer2RightHalf(RectTransform from, RectTransform to)
+    {
+        if (from == null || to == null)
+            return;
+        const float p2Scale = 0.90f;
+        to.anchorMin = new Vector2(0.5f, 1f);
+        to.anchorMax = new Vector2(0.5f, 1f);
+        to.pivot = new Vector2(0f, 1f);
+        to.localScale = from.localScale * p2Scale;
+        to.sizeDelta = from.sizeDelta;
+        var yOffset = -Mathf.Abs(from.anchoredPosition.y);
+        if (yOffset > -20f)
+            yOffset = -36f;
+        // +72 ref px past center (= 0.5375 on 1920 ref width), right edge ≈ 0.772.
+        to.anchoredPosition = new Vector2(72f, yOffset);
+    }
+
+    // Ensure no active graphic inside a repositioned ActionSwitchUI clips past the canvas edges.
+    private static void ClampInsideCanvas(RectTransform panel)
+    {
+        if (panel == null)
+            return;
+        try
+        {
+            Canvas.ForceUpdateCanvases();
+            var canvasRect = panel.GetComponentInParent<Canvas>()?.rootCanvas?.GetComponent<RectTransform>();
+            if (canvasRect == null)
+                return;
+            var cc = new Vector3[4];
+            canvasRect.GetWorldCorners(cc);
+            var cLeft = cc[0].x;
+            var cRight = cc[2].x;
+            var cBottom = cc[0].y;
+            var cTop = cc[2].y;
+            var cW = cRight - cLeft;
+            var cH = cTop - cBottom;
+            if (cW <= 0.001f || cH <= 0.001f)
+                return;
+
+            var minX = float.MaxValue;
+            var maxX = float.MinValue;
+            var minY = float.MaxValue;
+            var maxY = float.MinValue;
+            var corners = new Vector3[4];
+            var graphics = panel.GetComponentsInChildren<Graphic>(false);
+            for (var i = 0; i < graphics.Length; i++)
+            {
+                var g = graphics[i];
+                if (g == null || !g.enabled || !g.gameObject.activeInHierarchy)
+                    continue;
+                var rt = g.rectTransform;
+                if (rt == null || rt.rect.width <= 1f || rt.rect.height <= 1f)
+                    continue;
+                rt.GetWorldCorners(corners);
+                minX = Mathf.Min(minX, corners[0].x, corners[2].x);
+                maxX = Mathf.Max(maxX, corners[0].x, corners[2].x);
+                minY = Mathf.Min(minY, corners[0].y, corners[2].y);
+                maxY = Mathf.Max(maxY, corners[0].y, corners[2].y);
+            }
+            if (minX > maxX)
+                return;
+
+            var marginX = cW * 0.015f;
+            var marginY = cH * 0.015f;
+            var dx = 0f;
+            var dy = 0f;
+            if (maxX > cRight - marginX) dx = (cRight - marginX) - maxX;
+            else if (minX < cLeft + marginX) dx = (cLeft + marginX) - minX;
+            if (maxY > cTop - marginY) dy = (cTop - marginY) - maxY;
+            else if (minY < cBottom + marginY) dy = (cBottom + marginY) - minY;
+            if (Mathf.Abs(dx) > 0.001f || Mathf.Abs(dy) > 0.001f)
+            {
+                var p = panel.position;
+                panel.position = new Vector3(p.x + dx, p.y + dy, p.z);
+                Plugin.Logger.LogInfo($"Player 2 HUD: clamped {panel.name} inside canvas by ({dx:F2}, {dy:F2})");
+            }
+        }
+        catch { }
     }
 
     // Player 1's panel normally sits bottom-right; remember where, so it can
@@ -330,7 +418,11 @@ internal static class P2HudHide
     private static bool Prefix(ActionSwitchUI __instance)
     {
         if (!P2Hud.IsOriginal(__instance)) return true;
-        P2Hud.Copy.HideActionSwitch();
+        var p1 = SecondDiver.Player1;
+        var p1InQte = !SecondDiver.InPlayer2Turn && !P2Grab.Held
+            && p1 != null && (p1.IsBattleQTEState || p1.qteReferCount > 0);
+        if (!p1InQte)
+            P2Hud.Copy.HideActionSwitch();
         return !SecondDiver.InPlayer2Turn;
     }
 }
@@ -341,7 +433,11 @@ internal static class P2HudShowAll
     private static bool Prefix(ActionSwitchUI __instance, bool __0)
     {
         if (!P2Hud.IsOriginal(__instance)) return true;
-        P2Hud.Copy.ShowGroupAll(__0);
+        var p1 = SecondDiver.Player1;
+        var p1InQte = !__0 && !SecondDiver.InPlayer2Turn && !P2Grab.Held
+            && p1 != null && (p1.IsBattleQTEState || p1.qteReferCount > 0);
+        if (!p1InQte)
+            P2Hud.Copy.ShowGroupAll(__0);
         return !SecondDiver.InPlayer2Turn;
     }
 }

@@ -33,7 +33,7 @@ internal static class SecondDiver
 
     internal static string Status => _status;
     internal static bool IsPlayer2(PlayerCharacter character) =>
-        _p2Pointer != IntPtr.Zero && character != null && character.Pointer == _p2Pointer;
+        _p2Pointer != IntPtr.Zero && character != null && character.Ptr() == _p2Pointer;
     internal static PlayerCharacter Player2 => _p2;
     internal static PlayerCharacter Player1 => _p1;
 
@@ -73,7 +73,7 @@ internal static class SecondDiver
         {
             p1 = null;
         }
-        if (p1 == null || p1.Pointer == _p2Pointer)
+        if (p1 == null || p1.Ptr() == _p2Pointer)
         {
             _status = _p2 == null ? "waiting for a dive" : _status;
             return;
@@ -182,6 +182,7 @@ internal static class SecondDiver
                     {
                         try
                         {
+                            _p2.characterAnimator?.ResetTrigger(MetaData.k_Hash_Idle);
                             _p2.OnStartRangeAttack();
                             Plugin.Logger.LogInfo($"P2 aim: started directly (player 1 {_p1?.GetRangeActionState}); now {_p2.GetRangeActionState}");
                         }
@@ -228,6 +229,7 @@ internal static class SecondDiver
             Plugin.Logger.LogInfo($"Fire pressed by {(p1Fired ? "P1" : "P2")}: " + DescribeHarpoons());
             Plugin.Logger.LogInfo("Visuals at fire: " + DescribeVisuals());
         }
+        SplitScreenCamera.Tick(_p1, _p2);
         CoopCamera.Tick(_p1, _p2);
         SharedOxygen.Mirror();
         P2Oxygen.Tick(_p1, _p2);
@@ -237,6 +239,13 @@ internal static class SecondDiver
         GuideDump.Tick(_p1, _p2);
         MeleeTrace.Tick();
         WatchMelee();
+        WatchHurtLoop();
+        try
+        {
+            if (_p2 != null && _p2.qteReferCount == 0)
+                _p2.UpdateSafeCheckQTE();
+        }
+        catch { }
         WatchInteraction();
         ProbeInteraction();
         KeepPlayerOneAuthoritative();
@@ -255,7 +264,7 @@ internal static class SecondDiver
                 $"keys={P2Keys.Move} camera=[{CoopCamera.Describe()}] state=[{DescribeState(_p2)}] locked={_p2.IsMoveLocked} vel={_p2.GetComponent<Rigidbody2D>()?.velocity} | " +
                 $"P1 pos={_p1.transform.position} move={_p1.moveInput} locked={_p1.IsMoveLocked} " +
                 $"input={DescribeInputTarget()} " +
-                $"igmPlayerIsP1={InGameManager.TryGetPlayerCharacter?.Pointer == _p1.Pointer}");
+                $"igmPlayerIsP1={InGameManager.TryGetPlayerCharacter?.Ptr() == _p1.Ptr()}");
         }
     }
 
@@ -286,6 +295,26 @@ internal static class SecondDiver
             if (cloneHandler != null)
                 cloneHandler.enabled = false;
 
+            // Give the clone its own RuntimeAnimatorController BEFORE activation
+            // so PlayerCharacter.Awake()'s SceneLinkedSMB<PlayerCharacter>.Initialise
+            // never overwrites P1's SMBs (e.g. PlayerQTESuccesSMB / PlayerDamagedSMB).
+            try
+            {
+                var p1Anim = p1.characterAnimator;
+                var clonePc = clone.GetComponent<PlayerCharacter>();
+                var cloneAnim = clonePc != null ? clonePc.characterAnimator : clone.GetComponentInChildren<Animator>(true);
+                if (p1Anim != null && cloneAnim != null && p1Anim.runtimeAnimatorController != null)
+                {
+                    var controller = Object.Instantiate(p1Anim.runtimeAnimatorController);
+                    controller.name = p1Anim.runtimeAnimatorController.name + " (Player 2)";
+                    cloneAnim.runtimeAnimatorController = controller;
+                }
+            }
+            catch (Exception exception)
+            {
+                Plugin.Logger.LogWarning($"Pre-awake animator controller clone failed: {exception.Message}");
+            }
+
             ActionCallbacks.Snapshot(p1.inputAsset);
             clone.transform.SetParent(p1.transform.parent, true);
             ActionCallbacks.Restore("clone started");
@@ -296,17 +325,27 @@ internal static class SecondDiver
             _p2 = clone.GetComponent<PlayerCharacter>();
             if (_p2 == null)
                 throw new InvalidOperationException("clone has no PlayerCharacter");
-            _p2Pointer = _p2.Pointer;
+            _p2Pointer = _p2.Ptr();
 
             _p2Handler = cloneHandler;
-            _p2HandlerPointer = _p2Handler?.Pointer ?? IntPtr.Zero;
+            _p2HandlerPointer = _p2Handler?.Ptr() ?? IntPtr.Zero;
             Plugin.Logger.LogInfo(
                 $"Clone state: initialized={_p2.IsInitialized} handlerEnabled={_p2Handler?.enabled} " +
                 $"input={DescribeInputTarget()}");
             // Init() repositions the shared player group (it moved both divers),
-            // so only mark the clone initialized.
+            // so only mark the clone initialized and copy InvicibleDuration
+            // (without this, P2's i-frames stay 0s and rapid hits desync corFreeze,
+            // causing an endless looping Hit animation).
             if (!_p2.IsInitialized)
                 _p2.IsInitialized = true;
+            var invDur = p1.InvicibleDuration;
+            if (invDur <= 0f)
+            {
+                try { invDur = SingletonNoMono<StatusManager>.Instance.GetStatus(_p2.guid).GetValue(StatusDefine.invincibliltyDuration); }
+                catch { }
+            }
+            _p2.InvicibleDuration = invDur > 0f ? invDur : 1.5f;
+            Plugin.Logger.LogInfo($"Clone InvicibleDuration={_p2.InvicibleDuration:F2}s (P1={p1.InvicibleDuration:F2}s)");
             RestorePlayerOneInput(false);
             if (_p2.IsMoveLocked)
                 _p2.UnlockMove();
@@ -376,6 +415,7 @@ internal static class SecondDiver
                     RewireReferences(p1, clone, _p2);
             }
             P2Oxygen.Setup(p1, _p2);
+            P2FlashFix.Isolate(p1, _p2);
             ApplyCharms(_p2);
             SyncDashUI();
             _dashSyncAt = Time.realtimeSinceStartup + 1.5f;
@@ -429,7 +469,7 @@ internal static class SecondDiver
                 return;
             var current = asset.currentHandler;
             var takenByClone = current != null && _p2HandlerPointer != IntPtr.Zero &&
-                               current.Pointer == _p2HandlerPointer;
+                               current.Ptr() == _p2HandlerPointer;
             if (!takenByClone && !(force && current == null))
                 return;
             // Re-enabling player 1's receiver makes the game register it again
@@ -453,9 +493,9 @@ internal static class SecondDiver
             var current = _p1?.inputAsset?.currentHandler;
             if (current == null)
                 return "none";
-            if (current.Pointer == _p1.handler?.Pointer)
+            if (current.Ptr() == _p1.handler?.Ptr())
                 return "P1";
-            if (current.Pointer == _p2HandlerPointer)
+            if (current.Ptr() == _p2HandlerPointer)
                 return "P2-clone";
             return current.name;
         }
@@ -492,7 +532,7 @@ internal static class SecondDiver
         if (manager == null)
             return;
         var current = manager.playerCharacter;
-        if (current == null || current.Pointer != _p1.Pointer)
+        if (current == null || current.Ptr() != _p1.Ptr())
         {
             manager.playerCharacter = _p1;
             Plugin.Logger.LogWarning("InGameManager player was changed by the clone; restored player 1");
@@ -515,6 +555,8 @@ internal static class SecondDiver
             var camera = Object.FindFirstObjectByType<global::CameraManager>();
             if (camera != null && camera.IsSecondTarget(p2.transform))
                 camera.RemoveSecondTarget();
+            SplitScreenCamera.Stop();
+            P2HarpoonFocus.RestoreAll();
             CoopCamera.Stop(_p1);
             DiveIn.Finish();
             P2Hud.Destroy();
@@ -565,7 +607,7 @@ internal static class SecondDiver
 
     internal static void TracePhase(PlayerCharacter character, string phase)
     {
-        if (_p2Pointer == IntPtr.Zero || character == null || character.Pointer != _p2Pointer)
+        if (_p2Pointer == IntPtr.Zero || character == null || character.Ptr() != _p2Pointer)
             return;
         if (P2Keys.Move == Vector2.zero || _phaseLogs >= 120)
             return;
@@ -579,7 +621,7 @@ internal static class SecondDiver
 
     internal static void ApplyInput(PlayerCharacter character)
     {
-        if (_p2Pointer == IntPtr.Zero || character == null || character.Pointer != _p2Pointer)
+        if (_p2Pointer == IntPtr.Zero || character == null || character.Ptr() != _p2Pointer)
             return;
         // While aiming, Dave holds still and the stick only turns the aim
         // (otherwise the swim input kept pushing player 2 along).
@@ -603,6 +645,8 @@ internal static class SecondDiver
                 _p2Body.velocity = velocity * Mathf.Pow(0.02f, Time.deltaTime);
         }
         var aim = P2Keys.Aim;
+        if (aiming)
+            aim = P2HarpoonFocus.ApplyAimAssist(character, aim);
         character.aimInput = aim;
         character.aimInputRight = aim;
     }
@@ -661,7 +705,7 @@ internal static class SecondDiver
             var e1 = p1.effectHandler;
             var e2 = p2.effectHandler;
             var own = p2.GetComponentInChildren<CharacterEffectHandler>(true);
-            var shared = e1 != null && e2 != null && e1.Pointer == e2.Pointer;
+            var shared = e1 != null && e2 != null && e1.Ptr() == e2.Ptr();
             var foreign = e2 != null && !e2.transform.IsChildOf(p2.transform);
             Plugin.Logger.LogInfo($"Effects: P1 handler={e1?.name} P2 handler={e2?.name} shared={shared} notP2s={foreign} P2 has own={own != null}");
             if ((shared || foreign || e2 == null) && own != null)
@@ -686,14 +730,20 @@ internal static class SecondDiver
                 return;
             var shared = CountSharedBehaviours(a1, a2, out var total);
             Plugin.Logger.LogInfo($"Animator scripts: {shared} of {total} shared between the divers");
-            if (shared == 0)
-                return;
-            var controller = Object.Instantiate(a1.runtimeAnimatorController);
-            controller.name = a1.runtimeAnimatorController.name + " (Player 2)";
-            a2.runtimeAnimatorController = controller;
-            a2.Rebind();
-            shared = CountSharedBehaviours(a1, a2, out total);
-            Plugin.Logger.LogInfo($"Animator scripts after giving player 2 its own controller: {shared} of {total} shared");
+            if (shared > 0)
+            {
+                var controller = Object.Instantiate(a1.runtimeAnimatorController);
+                controller.name = a1.runtimeAnimatorController.name + " (Player 2)";
+                a2.runtimeAnimatorController = controller;
+                a2.Rebind();
+                shared = CountSharedBehaviours(a1, a2, out total);
+                Plugin.Logger.LogInfo($"Animator scripts after giving player 2 its own controller: {shared} of {total} shared");
+            }
+            // Always bind each Animator's SceneLinkedSMBs to its own diver (and
+            // re-init P2's BattleQTE transition controller) after any Rebind.
+            SceneLinkedSMB<PlayerCharacter>.Initialise(a2, p2);
+            SceneLinkedSMB<PlayerCharacter>.Initialise(a1, p1);
+            p2.battleQTEAnimTransitionCtrl?.Init(a2);
         }
         catch (Exception exception)
         {
@@ -709,10 +759,10 @@ internal static class SecondDiver
         var pointers = new System.Collections.Generic.HashSet<IntPtr>();
         foreach (var behaviour in mine)
             if (behaviour != null)
-                pointers.Add(behaviour.Pointer);
+                pointers.Add(behaviour.Ptr());
         var shared = 0;
         foreach (var behaviour in theirs)
-            if (behaviour != null && pointers.Contains(behaviour.Pointer))
+            if (behaviour != null && pointers.Contains(behaviour.Ptr()))
                 shared++;
         return shared;
     }
@@ -796,39 +846,30 @@ internal static class SecondDiver
         {
             if (component == null)
                 continue;
-            object managed;
-            try
-            {
-                managed = CastToManaged(component);
-            }
-            catch
-            {
-                managed = null;
-            }
-            var type = managed?.GetType();
-            if (type == null)
+            var type = component.GetType();
+            if (type.Namespace != null && (type.Namespace.StartsWith("UnityEngine") || type.Namespace.StartsWith("TMPro")))
                 continue;
-            foreach (var property in type.GetProperties(
-                         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public))
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Component) && t != typeof(object); t = t.BaseType)
             {
-                if (!typeof(Object).IsAssignableFrom(property.PropertyType) || property.GetIndexParameters().Length > 0)
-                    continue;
-                if (type.GetField("NativeFieldInfoPtr_" + property.Name,
-                        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic) == null)
-                    continue;
-                try
+                foreach (var field in t.GetFields(flags))
                 {
-                    if (property.GetValue(managed) is not Object value || value == null)
+                    if (!typeof(Object).IsAssignableFrom(field.FieldType))
                         continue;
-                    var target = value.TryCast<Component>()?.transform ?? value.TryCast<GameObject>()?.transform;
-                    if (target == null || !target.IsChildOf(p1Root.transform))
-                        continue;
-                    found++;
-                    Plugin.Logger.LogWarning(
-                        $"Clone {component.name}/{type.Name}.{property.Name} points at player 1's {target.name}");
-                }
-                catch
-                {
+                    try
+                    {
+                        if (field.GetValue(component) is not Object value || value == null)
+                            continue;
+                        var target = (value as Component)?.transform ?? (value as GameObject)?.transform;
+                        if (target == null || !target.IsChildOf(p1Root.transform))
+                            continue;
+                        found++;
+                        Plugin.Logger.LogWarning(
+                            $"Clone {component.name}/{type.Name}.{field.Name} points at player 1's {target.name}");
+                    }
+                    catch
+                    {
+                    }
                 }
             }
         }
@@ -848,72 +889,62 @@ internal static class SecondDiver
         var p1Root = p1.transform;
         var rewired = 0;
         var owners = 0;
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
         foreach (var component in scanRoot.GetComponentsInChildren<Component>(true))
         {
             if (component == null)
                 continue;
-            object managed;
-            try
-            {
-                managed = CastToManaged(component);
-            }
-            catch
-            {
+            var type = component.GetType();
+            if (type.Namespace != null && (type.Namespace.StartsWith("UnityEngine") || type.Namespace.StartsWith("TMPro")))
                 continue;
-            }
-            var type = managed?.GetType();
-            if (type == null)
-                continue;
-            foreach (var property in type.GetProperties(
-                         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public))
+            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Component) && t != typeof(object); t = t.BaseType)
             {
-                if (!property.CanWrite || property.GetIndexParameters().Length > 0 ||
-                    !typeof(Object).IsAssignableFrom(property.PropertyType))
-                    continue;
-                if (type.GetField("NativeFieldInfoPtr_" + property.Name,
-                        System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic) == null)
-                    continue;
-                try
+                foreach (var field in t.GetFields(flags))
                 {
-                    var value = property.GetValue(managed) as Object;
-                    if (value == null)
+                    if (field.IsInitOnly || !typeof(Object).IsAssignableFrom(field.FieldType))
+                        continue;
+                    try
                     {
-                        if (fillOwners &&
-                            (property.PropertyType == typeof(PlayerCharacter) || property.PropertyType == typeof(BaseCharacter)))
+                        var value = field.GetValue(component) as Object;
+                        if (value == null)
                         {
-                            property.SetValue(managed, Activator.CreateInstance(property.PropertyType, p2.Pointer));
-                            owners++;
-                            Plugin.Logger.LogInfo($"Owner set: {component.name}/{type.Name}.{property.Name} -> player 2");
-                        }
-                        continue;
-                    }
-                    var target = value.TryCast<Component>()?.transform ?? value.TryCast<GameObject>()?.transform;
-                    if (target == null || !target.IsChildOf(p1Root))
-                        continue;
-                    var path = RelativePath(p1Root, target);
-                    var counterpart = path.Length == 0 ? clone.transform : clone.transform.Find(path);
-                    if (counterpart == null)
-                    {
-                        Plugin.Logger.LogWarning($"No clone counterpart for {component.name}/{type.Name}.{property.Name} ({path})");
-                        continue;
-                    }
-                    IntPtr pointer;
-                    if (value.TryCast<GameObject>() != null)
-                        pointer = counterpart.gameObject.Pointer;
-                    else
-                    {
-                        var match = counterpart.GetComponent(value.GetIl2CppType());
-                        if (match == null)
+                            if (fillOwners &&
+                                (field.FieldType == typeof(PlayerCharacter) || field.FieldType == typeof(BaseCharacter)))
+                            {
+                                field.SetValue(component, p2);
+                                owners++;
+                                Plugin.Logger.LogInfo($"Owner set: {component.name}/{type.Name}.{field.Name} -> player 2");
+                            }
                             continue;
-                        pointer = match.Pointer;
+                        }
+                        var target = (value as Component)?.transform ?? (value as GameObject)?.transform;
+                        if (target == null || !target.IsChildOf(p1Root))
+                            continue;
+                        var path = RelativePath(p1Root, target);
+                        var counterpart = path.Length == 0 ? clone.transform : clone.transform.Find(path);
+                        if (counterpart == null)
+                        {
+                            Plugin.Logger.LogWarning($"No clone counterpart for {component.name}/{type.Name}.{field.Name} ({path})");
+                            continue;
+                        }
+                        Object replacement;
+                        if (value is GameObject)
+                            replacement = counterpart.gameObject;
+                        else
+                        {
+                            var match = counterpart.GetComponent(value.GetType()) ?? counterpart.GetComponent(field.FieldType);
+                            if (match == null || !field.FieldType.IsInstanceOfType(match))
+                                continue;
+                            replacement = match;
+                        }
+                        field.SetValue(component, replacement);
+                        rewired++;
+                        Plugin.Logger.LogInfo($"Rewired {component.name}/{type.Name}.{field.Name} -> clone {path}");
                     }
-                    property.SetValue(managed, Activator.CreateInstance(property.PropertyType, pointer));
-                    rewired++;
-                    Plugin.Logger.LogInfo($"Rewired {component.name}/{type.Name}.{property.Name} -> clone {path}");
-                }
-                catch (Exception exception)
-                {
-                    Plugin.Logger.LogWarning($"Rewire {type.Name}.{property.Name} failed: {exception.Message}");
+                    catch (Exception exception)
+                    {
+                        Plugin.Logger.LogWarning($"Rewire {type.Name}.{field.Name} failed: {exception.Message}");
+                    }
                 }
             }
         }
@@ -1305,6 +1336,255 @@ internal static class SecondDiver
         }
     }
 
+    private static float _p2HitSince = -1f;
+    private static float _p2HitNoFreezeSince = -1f;
+    private static float _p2HitForcePlayAt = -1f;
+    private static float _p2QteStuckSince = -1f;
+    private static int _hurtWatchLogs;
+
+    // Failsafe against P2 endlessly looping the Hit or BattleQTE hurt animation:
+    //  - Keeps InvicibleDuration synced with P1.
+    //  - If P2 stays in Animator state "Hit" after corFreeze finishes (e.g. hit while
+    //    m_RangeActionState was Fire/Return or Idle trigger was consumed), or for > 1.0s
+    //    continuously, clears triggers/locks and transitions cleanly back to Idle.
+    //  - If P2 stays in IsBattleQTE without an active grab/QTE for > 3.2s, clears it.
+    internal static void WatchHurtLoop(bool forceCheckForTest = false)
+    {
+        if (_p2 == null || _p2.IsDead())
+        {
+            _p2HitSince = _p2HitNoFreezeSince = _p2HitForcePlayAt = _p2QteStuckSince = -1f;
+            return;
+        }
+        try
+        {
+            if (_p1 != null && _p1.InvicibleDuration > 0f && _p2.InvicibleDuration < _p1.InvicibleDuration)
+                _p2.InvicibleDuration = _p1.InvicibleDuration;
+
+            var anim = _p2.characterAnimator;
+            if (anim == null)
+                return;
+
+            var now = Time.realtimeSinceStartup;
+            var state = anim.GetCurrentAnimatorStateInfo(0);
+            var inHit = state.IsName("Hit") || state.IsTag("Hit");
+
+            if (inHit)
+            {
+                if (_p2HitSince < 0f)
+                    _p2HitSince = now;
+
+                var freezeEnded = !_p2.IsHurtFreeze && _p2.corFreeze == null;
+                if (freezeEnded)
+                {
+                    if (_p2HitNoFreezeSince < 0f)
+                        _p2HitNoFreezeSince = now;
+                }
+                else
+                {
+                    _p2HitNoFreezeSince = -1f;
+                }
+
+                var stuckLong = now - _p2HitSince > 1.0f;
+                var stuckNoFreeze = freezeEnded && (now - _p2HitNoFreezeSince > 0.18f);
+                if (forceCheckForTest || stuckLong || stuckNoFreeze)
+                {
+                    if (_hurtWatchLogs++ < 20)
+                        Plugin.Logger.LogWarning(
+                            $"P2 hurt-loop watchdog recovered Hit state (held={now - _p2HitSince:F2}s, " +
+                            $"freeze={_p2.IsHurtFreeze}, corFreeze={_p2.corFreeze != null}, " +
+                            $"rangeState={_p2.GetRangeActionState}, invDur={_p2.InvicibleDuration:F2})");
+
+                    if (_p2.corFreeze != null)
+                    {
+                        try { _p2.StopCoroutine(_p2.corFreeze); } catch { }
+                        _p2.corFreeze = null;
+                    }
+                    _p2.m_IsHurtFreeze = false;
+                    if (_p2.GetRangeActionState == RangeActionState.Fire || _p2.GetRangeActionState == RangeActionState.Return)
+                        _p2.SetRangeActionState(RangeActionState.None);
+
+                    anim.ResetTrigger(MetaData.k_Hash_Hurt);
+                    anim.ResetTrigger(MetaData.k_Hash_GrabHurt);
+                    _p2.battleQTEAnimTransitionCtrl?.ResetTrigger(PlayerCharacter.BattleQTE.Hurt);
+                    _p2.battleQTEAnimTransitionCtrl?.ResetTrigger(PlayerCharacter.BattleQTE.PlayDaveAnim);
+                    if (!P2Grab.Held && _p2.qteReferCount == 0)
+                    {
+                        _p2.battleQTEAnimTransitionCtrl?.SetBool(PlayerCharacter.BattleQTE.IsBattleQTE, false);
+                        _p2.IsBattleQTEState = false;
+                    }
+                    anim.SetTrigger(MetaData.k_Hash_Idle);
+
+                    if (forceCheckForTest || (_p2HitForcePlayAt > 0f && now >= _p2HitForcePlayAt))
+                    {
+                        anim.Play(MetaData.k_Hash_Idle, 0, 0f);
+                        _p2HitForcePlayAt = -1f;
+                    }
+                    else if (_p2HitForcePlayAt < 0f)
+                    {
+                        _p2HitForcePlayAt = now + 0.15f;
+                    }
+
+                    _p2HitSince = now - 0.85f;
+                    _p2HitNoFreezeSince = now;
+                }
+            }
+            else
+            {
+                _p2HitSince = -1f;
+                _p2HitNoFreezeSince = -1f;
+                _p2HitForcePlayAt = -1f;
+            }
+
+            // Guard against stuck BattleQTE hurt/struggle state when not held.
+            var stuckQte = !P2Grab.Held && _p2.qteReferCount == 0 &&
+                _p2.battleQTEAnimTransitionCtrl != null &&
+                _p2.battleQTEAnimTransitionCtrl.GetBool(PlayerCharacter.BattleQTE.IsBattleQTE);
+            if (stuckQte)
+            {
+                if (_p2QteStuckSince < 0f)
+                    _p2QteStuckSince = now;
+                if (now - _p2QteStuckSince > 3.2f)
+                {
+                    _p2QteStuckSince = -1f;
+                    Plugin.Logger.LogWarning("P2 hurt-loop watchdog cleared stuck BattleQTE state (>3.2s with no active grab)");
+                    _p2.StopBattleQTE();
+                    _p2.IsBattleQTEState = false;
+                }
+            }
+            else
+            {
+                _p2QteStuckSince = -1f;
+            }
+        }
+        catch (Exception exception)
+        {
+            if (_hurtWatchLogs++ < 10)
+                Plugin.Logger.LogWarning($"P2 hurt-loop watch failed: {exception.Message}");
+        }
+    }
+
+    // Automated QA tests for Bug 2 (SMB separation & P1 grab ownership isolation)
+    // and Bug 3 (P2 InvicibleDuration & hurt-loop recovery).
+    internal static void RunBug2And3Tests(Action<bool, string, string> result)
+    {
+        var p1 = _p1;
+        var p2 = _p2;
+        if (p1 == null || p2 == null)
+        {
+            result(false, "Bug 2/3 regression checks", "P1 or P2 missing");
+            return;
+        }
+
+        // 1. Animator SMB ownership + InvicibleDuration check
+        try
+        {
+            var a1 = p1.characterAnimator;
+            var a2 = p2.characterAnimator;
+            var shared = (a1 != null && a2 != null) ? CountSharedBehaviours(a1, a2, out _) : -1;
+            var p1Wrong = 0;
+            var p2Wrong = 0;
+            if (a1 != null)
+            {
+                foreach (var smb in a1.GetBehaviours<SceneLinkedSMB<PlayerCharacter>>())
+                    if (smb != null && smb.m_MonoBehaviour != p1)
+                        p1Wrong++;
+            }
+            if (a2 != null)
+            {
+                foreach (var smb in a2.GetBehaviours<SceneLinkedSMB<PlayerCharacter>>())
+                    if (smb != null && smb.m_MonoBehaviour != p2)
+                        p2Wrong++;
+            }
+            var invOk = p2.InvicibleDuration > 0.5f;
+            var ok = shared == 0 && p1Wrong == 0 && p2Wrong == 0 && invOk;
+            result(ok, "P2 SMB ownership & i-frames",
+                $"sharedSMBs={shared} p1Wrong={p1Wrong} p2Wrong={p2Wrong} p2InvDur={p2.InvicibleDuration:F2}s (p1={p1.InvicibleDuration:F2}s)");
+        }
+        catch (Exception e)
+        {
+            result(false, "P2 SMB ownership & i-frames", $"exception: {e.Message}");
+        }
+
+        // 2. P1 shark-grab ownership isolation (Bug 2): mark a fish holding P1 while
+        //    fish.Target is switched to P2 and verify Skip/IsHoldingP1 keeps steps on P1
+        //    and P2Grab is NOT started.
+        GameObject spawned = null;
+        try
+        {
+            spawned = FishSpawner.SpawnAt("Saw", p2.transform.position + Vector3.right * 1.5f);
+            var fish = spawned != null ? spawned.GetComponentInChildren<DR.AI.SABaseFishSystem>(true) : null;
+            if (fish != null)
+            {
+                NoSharkGrab.MarkHoldingP1(fish);
+                fish.Target = p2.transform;
+                var holdingP1 = NoSharkGrab.IsHoldingP1(fish);
+                var skipped = NoSharkGrab.Skip("test mid-grab", fish.name, true, fish);
+                var p2Grabbed = P2Grab.Held;
+                NoSharkGrab.ClearHoldingP1(fish);
+                var cleared = !NoSharkGrab.IsHoldingP1(fish);
+                var ok = holdingP1 && !skipped && !p2Grabbed && cleared;
+                result(ok, "P1 grab ownership isolation",
+                    $"holdingP1={holdingP1} redirectedToP2={skipped} p2Grabbed={p2Grabbed} cleared={cleared}");
+            }
+            else
+            {
+                result(false, "P1 grab ownership isolation", "could not spawn test shark");
+            }
+        }
+        catch (Exception e)
+        {
+            result(false, "P1 grab ownership isolation", $"exception: {e.Message}");
+        }
+        finally
+        {
+            if (spawned != null)
+            {
+                try { NoSharkGrab.ClearHoldingP1(spawned.transform); } catch { }
+                try { Object.Destroy(spawned); } catch { }
+            }
+        }
+
+        // 3. P2 hurt-loop recovery test (Bug 3): put P2 into Hit state with stale
+        //    RangeActionState.Fire and corFreeze=null -> WatchHurtLoop must recover to Idle.
+        var prevRange = p2.GetRangeActionState;
+        try
+        {
+            var anim = p2.characterAnimator;
+            p2.SetRangeActionState(RangeActionState.Fire);
+            p2.m_IsHurtFreeze = false;
+            p2.corFreeze = null;
+            anim.Play("Hit", 0, 0f);
+            anim.Update(0.01f);
+            var enteredHit = anim.GetCurrentAnimatorStateInfo(0).IsName("Hit");
+
+            WatchHurtLoop(forceCheckForTest: true);
+            anim.Update(0.01f);
+            var exitedHit = !anim.GetCurrentAnimatorStateInfo(0).IsName("Hit");
+            var rangeCleared = p2.GetRangeActionState == RangeActionState.None;
+
+            // Also verify that a stale armed Idle trigger (left after OnAfterFreeze
+            // while already in Idle) does not cancel P2's next OnStartRangeAttack.
+            anim.SetTrigger(MetaData.k_Hash_Idle);
+            p2.OnStartRangeAttack();
+            anim.Update(0.02f);
+            var aimAfterStaleIdle = p2.GetRangeActionState == RangeActionState.Aim;
+            p2.OnCancelRangeAttack();
+            p2.SetRangeActionState(RangeActionState.None);
+            anim.ResetTrigger(MetaData.k_Hash_Idle);
+
+            result(enteredHit && exitedHit && rangeCleared && aimAfterStaleIdle, "P2 hurt-loop recovery",
+                $"enteredHit={enteredHit} exitedHit={exitedHit} rangeCleared={rangeCleared} aimAfterStaleIdle={aimAfterStaleIdle}");
+        }
+        catch (Exception e)
+        {
+            result(false, "P2 hurt-loop recovery", $"exception: {e.Message}");
+        }
+        finally
+        {
+            try { p2.SetRangeActionState(prevRange); } catch { }
+        }
+    }
+
     private static int _gunGuideLogs;
     private static int _aimRetryFrame = -1;
     private static int _qteLogs;
@@ -1405,7 +1685,7 @@ internal static class SecondDiver
             var arm = character?.RangeAttackArm;
             var guide = arm?.attackRangeObject;
             return $"harpoonGun={Where(harpoonGun)} gun={Where(gun)} arm={Where(arm?.gameObject)} guide={Where(guide)} " +
-                   $"armPlayerIsSelf={arm?.m_Player?.Pointer == character?.Pointer}";
+                   $"armPlayerIsSelf={arm?.m_Player?.Ptr() == character?.Ptr()}";
         }
         catch (Exception exception)
         {
@@ -1434,11 +1714,11 @@ internal static class SecondDiver
                 return "no harpoon handler";
             var projectile = handler.harpoonProjectile;
             var owner = projectile?.Owner;
-            return $"handler={Short(handler.Pointer)} projectile={Short(projectile?.Pointer)} " +
-                   $"projectileHandler={Short(projectile?.m_HarpoonHandler?.Pointer)} " +
+            return $"handler={Short(handler.Ptr())} projectile={Short(projectile?.Ptr())} " +
+                   $"projectileHandler={Short(projectile?.m_HarpoonHandler?.Ptr())} " +
                    $"owner={owner?.root?.name}/{owner?.name} ownerIsP1={owner != null && _p1 != null && owner.IsChildOf(_p1.transform)} " +
                    $"ownerIsP2={owner != null && _p2 != null && owner.IsChildOf(_p2.transform)} " +
-                   $"rope={Short(handler.harpoonRope?.Pointer)} projectileObject={Short(handler.m_ProjectileObject?.Pointer)}";
+                   $"rope={Short(handler.harpoonRope?.Ptr())} projectileObject={Short(handler.m_ProjectileObject?.Ptr())}";
         }
         catch (Exception exception)
         {
@@ -1516,7 +1796,7 @@ internal static class SecondDiver
         var camera = Object.FindFirstObjectByType<global::CameraManager>();
         Plugin.Logger.LogInfo(
             $"P1 aiming: aim={_p1.aimInput} aimRight={_p1.aimInputRight} action={_p1.PlayerActionState} " +
-            $"range={_p1.GetRangeActionState} armPlayerIsP1={_p1.RangeAttackArm?.m_Player?.Pointer == _p1.Pointer} " +
+            $"range={_p1.GetRangeActionState} armPlayerIsP1={_p1.RangeAttackArm?.m_Player?.Ptr() == _p1.Ptr()} " +
             $"cameraSecond={camera?.SecondTargetTransform?.name} cameraPrimary={camera?.PrimaryTargetTransform?.name} " +
             $"mouse={mouse.position.ReadValue()}");
     }
@@ -1549,7 +1829,7 @@ internal static class SecondDiver
     // cleanly, the game must not see player 2 as "the player" now.
     internal static void EnsurePlayerOneTurn(PlayerCharacter character)
     {
-        if (IsPlayer2(character) || _p1 == null || character.Pointer != _p1.Pointer || _swapDepth == 0)
+        if (IsPlayer2(character) || _p1 == null || character.Ptr() != _p1.Ptr() || _swapDepth == 0)
             return;
         _swapDepth = 0;
         if (_manager != null)
@@ -1600,21 +1880,7 @@ internal static class SecondDiver
         }
     }
 
-    private static object CastToManaged(Component component)
-    {
-        var classPtr = component.ObjectClass;
-        var il2cppType = Il2CppType.TypeFromPointer(classPtr);
-        var fullName = il2cppType.FullName;
-        foreach (var assembly in System.AppDomain.CurrentDomain.GetAssemblies())
-        {
-            var type = assembly.GetType(fullName) ?? assembly.GetType("Il2Cpp" + fullName);
-            if (type == null)
-                continue;
-            var constructor = type.GetConstructor(new[] { typeof(IntPtr) });
-            return constructor?.Invoke(new object[] { component.Pointer });
-        }
-        return null;
-    }
+    private static object CastToManaged(Component component) => component;
 
     private static void LogPlayerOneInput()
     {

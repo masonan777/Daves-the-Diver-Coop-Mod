@@ -30,8 +30,9 @@ internal static class P2Grab
     private const float DrainPerSecond = 0.03f; // of the full tank
     private const float MaxHold = 8f;
 
-    internal static bool Held => (object)_creature != null;
+    internal static bool Held => _creature != null;
     internal static bool Enabled => _enabled != null && _enabled.Value;
+    internal static bool RecentlyReleased => !Held && Time.time < _immuneUntil;
 
     // The creature's own result triggers (from its mash prompt), so it plays
     // its "shaken off" animation when player 2 breaks free.
@@ -52,7 +53,7 @@ internal static class P2Grab
         try
         {
             var t = c.GetComponentInParent<DR.AI.FishAISystem>(true)?.transform ?? c.transform.root;
-            return t != null && t.Pointer == _creature.Pointer;
+            return t != null && t.Ptr() == _creature.Ptr();
         }
         catch { return false; }
     }
@@ -94,6 +95,7 @@ internal static class P2Grab
             }
         }
         catch (Exception exception) { Plugin.Logger.LogInfo($"P2 grab: bite end failed ({exception.Message})"); }
+        QteRedirect.FinishOnP2(_creature, escaped);
         _resultAnimator = null;
         _successTrigger = _failTrigger = null;
     }
@@ -295,6 +297,19 @@ internal static class P2Grab
                     body.position = pos;
             }
             EndStruggle(p2);
+            if (p2 != null)
+            {
+                try
+                {
+                    p2.battleQTEAnimTransitionCtrl?.ResetTrigger(PlayerCharacter.BattleQTE.Hurt);
+                    p2.battleQTEAnimTransitionCtrl?.ResetTrigger(PlayerCharacter.BattleQTE.PlayDaveAnim);
+                    p2.battleQTEAnimTransitionCtrl?.SetBool(PlayerCharacter.BattleQTE.IsBattleQTE, false);
+                    p2.IsBattleQTEState = false;
+                    p2.characterAnimator?.ResetTrigger(MetaData.k_Hash_Hurt);
+                    p2.characterAnimator?.ResetTrigger(MetaData.k_Hash_GrabHurt);
+                }
+                catch { }
+            }
             PlayResult(escaped);
             if (p2 != null)
             {
@@ -328,7 +343,7 @@ internal static class P2Grab
         if (!Held || _gameBar)
             return;
         var p2 = SecondDiver.Player2;
-        var cam = Camera.main;
+        var cam = SplitScreenCamera.CameraForPlayer2 ?? Camera.main;
         if (p2 == null || cam == null)
             return;
         _style ??= new GUIStyle(GUI.skin.label)
@@ -369,15 +384,15 @@ internal static class P2Struggle
         var p2 = SecondDiver.Player2;
         // The game's struggle on player 2 brings its mash bar (which takes
         // player 1's controls) and hides the HUD: the mod's grab does it instead.
-        if (p2 != null && __instance != null && __instance.Pointer == p2.Pointer && P2Grab.Enabled && !NoSharkGrab.TestOff)
+        if (p2 != null && __instance != null && __instance.Ptr() == p2.Ptr() && P2Grab.Enabled && !NoSharkGrab.TestOff)
         {
             Plugin.Logger.LogInfo($"Grab struggle on player 2 by '{__0}' skipped (the mod runs player 2's grab)");
             CoopTest.Record($"game struggle on P2 skipped ({__0})");
             return false;
         }
-        if (p1 != null && __instance != null && __instance.Pointer == p1.Pointer)
+        if (p1 != null && __instance != null && __instance.Ptr() == p1.Ptr())
             P2Grab.LearnAnimation(__0);
-        Plugin.Logger.LogInfo($"Grab struggle started on {(p1 != null && __instance != null && __instance.Pointer == p1.Pointer ? "player 1" : "player 2")} (by '{__0}', p2Turn={SecondDiver.InPlayer2Turn})");
+        Plugin.Logger.LogInfo($"Grab struggle started on {(p1 != null && __instance != null && __instance.Ptr() == p1.Ptr() ? "player 1" : "player 2")} (by '{__0}', p2Turn={SecondDiver.InPlayer2Turn})");
         return true;
     }
 }
@@ -400,6 +415,10 @@ internal static class P2GrabPrompt
             if (who == null && __instance._animator != null)
                 who = __instance._animator;
             if (who == null)
+                return true;
+            var p1 = SecondDiver.Player1;
+            if (NoSharkGrab.IsHoldingP1(who) ||
+                (p1 != null && (p1.IsBattleQTEState || GrabAttach.P1Attached) && !P2Grab.HoldsBy(who)))
                 return true;
             var onP2 = P2Grab.HoldsBy(who) || GrabAttach.FishOnP2(who) || NoSharkGrab.CloserToPlayer2(who);
             if (!onP2)
@@ -448,15 +467,29 @@ internal static class P2PanicAnimation
                     Plugin.Logger.LogInfo($"P2 grab: {fish} grab animation on Dave skipped (block list)");
                 return false;
             }
-            // Player 1 already held by this kind of grab: it's player 1's.
-            if (p1 != null && p1.IsBattleQTEState && !P2Grab.Held)
+            // If this creature is holding player 1 (or player 1 is in BattleQTE
+            // and this creature is NOT holding P2), keep the animation on P1.
+            if (NoSharkGrab.IsHoldingP1(__0))
+                return true;
+            var p1InQte = p1 != null && (p1.IsBattleQTEState || GrabAttach.P1Attached ||
+                (p1.battleQTEAnimTransitionCtrl != null && p1.battleQTEAnimTransitionCtrl.GetBool(PlayerCharacter.BattleQTE.IsBattleQTE)));
+            if (p1InQte && !P2Grab.HoldsBy(__0))
                 return true;
             var bite = __0.GetComponentInParent<DR.AI.Biteable>(true) ?? __0.GetComponentInChildren<DR.AI.Biteable>(true);
-            // Only when the creature is really on player 2 (not just nearer to
-            // player 2: that sent player 1's attacks to player 2).
-            var onP2 = P2Grab.HoldsBy(__0) || GrabAttach.FishOnP2(__0) || (bite != null && BiteRedirect.Targets(bite));
+            // Only redirect to P2 when this creature is actually grabbing P2
+            // (never just because shark.Target switched to P2!).
+            var onP2 = P2Grab.HoldsBy(__0) || QteRedirect.Targets(__0) || (bite != null && BiteRedirect.Targets(bite));
             if (!onP2)
                 return true;
+            // After P2 breaks free, the creature's break-free/success animation
+            // can fire PlayDaveAnimation one more time; skip it so P2 doesn't
+            // get pushed back into looping BattleQTE hurt animation forever.
+            if (P2Grab.RecentlyReleased)
+            {
+                if (_logs++ < 20)
+                    Plugin.Logger.LogInfo($"P2 grab: skipped post-release {fish} panic animation on player 2");
+                return false;
+            }
             SecondDiver.BeginPlayer2Turn(p2);
             __state = true;
             CoopTest.Record($"creature panic animation sent to P2 ({fish})");
@@ -474,5 +507,42 @@ internal static class P2PanicAnimation
     {
         if (__state)
             SecondDiver.EndPlayer2Turn(SecondDiver.Player2);
+    }
+}
+
+[HarmonyLib.HarmonyPatch(typeof(PlayerCharacter), nameof(PlayerCharacter.CommonQTEEnd))]
+internal static class P1GrabOwnershipEndPatch
+{
+    private static void Postfix(PlayerCharacter __instance)
+    {
+        var p1 = SecondDiver.Player1;
+        if (p1 != null && __instance != null && __instance.Ptr() == p1.Ptr())
+            NoSharkGrab.ClearAllP1Holds();
+    }
+}
+
+// AniEventConsumer.ReleaseDave only clears InGameManager.Instance.playerCharacter (P1).
+// When P2 was animated in BattleQTE (e.g. post-grab or debuff), release P2 too so
+// P2 never gets stranded looping a QTE hurt animation.
+[HarmonyLib.HarmonyPatch(typeof(AniEventConsumer), nameof(AniEventConsumer.ReleaseDave))]
+internal static class P2ReleaseDavePatch
+{
+    private static void Postfix()
+    {
+        var p2 = SecondDiver.Player2;
+        if (p2 == null || P2Grab.Held || p2.qteReferCount > 0)
+            return;
+        try
+        {
+            if (p2.battleQTEAnimTransitionCtrl != null &&
+                p2.battleQTEAnimTransitionCtrl.GetBool(PlayerCharacter.BattleQTE.IsBattleQTE))
+            {
+                p2.battleQTEAnimTransitionCtrl.SetTrigger(PlayerCharacter.BattleQTE.ReleaseDave);
+                p2.EndBattleQTE();
+                p2.StopInteraction();
+                p2.IsBattleQTEState = false;
+            }
+        }
+        catch { }
     }
 }

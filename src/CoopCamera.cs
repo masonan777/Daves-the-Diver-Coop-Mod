@@ -29,6 +29,12 @@ internal static class CoopCamera
             Stop(p1);
             return;
         }
+        if (SplitScreenCamera.Active)
+        {
+            if (_following)
+                Stop(p1);
+            return;
+        }
         try
         {
             if (_anchor == null)
@@ -55,14 +61,14 @@ internal static class CoopCamera
                 _haveOffset = true;
                 Plugin.Logger.LogInfo($"Co-op camera offset from player 1: {_offset}");
             }
-            if (primary != null && primary.Pointer == p1.transform.Pointer)
+            if (primary != null && primary.Ptr() == p1.transform.Ptr())
             {
                 _camera.ChangeTarget(_anchor.transform);
                 if (!_following)
                     Plugin.Logger.LogInfo("Camera now follows the midpoint between the divers");
                 _following = true;
             }
-            else if (primary == null || primary.Pointer != _anchor.transform.Pointer)
+            else if (primary == null || primary.Ptr() != _anchor.transform.Ptr())
             {
                 _following = false;
             }
@@ -81,7 +87,7 @@ internal static class CoopCamera
     // After the game's own camera step: put the camera back where the mod has it.
     internal static void HoldPosition()
     {
-        if (!_following || !_haveLastSet || _camera == null)
+        if (SplitScreenCamera.Active || !_following || !_haveLastSet || _camera == null || StoryCoop.InStory)
             return;
         try
         {
@@ -106,7 +112,7 @@ internal static class CoopCamera
         var view = Camera.main;
         if (view == null)
             return;
-        if (_view == null || view.Pointer != _view.Pointer)
+        if (_view == null || view.Ptr() != _view.Ptr())
         {
             _view = view;
             _baseLens = view.orthographic ? view.orthographicSize : view.fieldOfView;
@@ -132,7 +138,7 @@ internal static class CoopCamera
     // ourselves toward the midpoint (same offset it had from player 1).
     internal static void Drive()
     {
-        if (!_following || !_haveOffset || _camera == null || _anchor == null)
+        if (SplitScreenCamera.Active || !_following || !_haveOffset || _camera == null || _anchor == null || StoryCoop.InStory)
             return;
         try
         {
@@ -169,7 +175,7 @@ internal static class CoopCamera
     // Called after the frame's movement: keep player 2 on screen.
     internal static void Leash(PlayerCharacter p2)
     {
-        if (p2 == null || !_following || DiveIn.Active)
+        if (SplitScreenCamera.Active || p2 == null || !_following || DiveIn.Active)
             return;
         var view = Camera.main;
         if (view == null)
@@ -219,7 +225,7 @@ internal static class CoopCamera
         try
         {
             if (_following && _camera != null && _anchor != null && p1 != null &&
-                _camera.PrimaryTargetTransform?.Pointer == _anchor.transform.Pointer)
+                _camera.PrimaryTargetTransform?.Ptr() == _anchor.transform.Ptr())
             {
                 _following = false; // so the camera guard lets this through
                 _camera.ChangeTarget(p1.transform);
